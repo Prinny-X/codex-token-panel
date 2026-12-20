@@ -12,12 +12,11 @@ from math import isfinite
 from pathlib import Path
 from threading import RLock
 from compression import zstd
+from model_usage import Meter, WANTED, ROUTES, counts
 
 _home = Path(os.getenv("CODEX_HOME") or Path.home()/".codex").resolve()
 _lock = RLock()
 _cache = OrderedDict()
-_keys = ("input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens")
-_wanted = (b'"task_started"', b'"turn_context"', b'"task_complete"', b'"turn_aborted"', b'"token_count"')
 _note = "速度按轮次耗时估算，含工具调用。首字延迟来自已完成轮次。"
 
 def _limits(raw):
@@ -54,9 +53,6 @@ def _seconds(value):
 def _rate(count,elapsed):
     return round(count/elapsed,2) if count and elapsed and elapsed>=0.01 else None
 
-def _counts(obj):
-    return [max(0,int(obj.get(k) or 0)) for k in _keys]
-
 class _State:
     def __init__(self,tid,model):
         self.id=tid
@@ -66,7 +62,8 @@ class _State:
         self.status="unknown"
         self.turn=[0]*4
         self.last=[0]*4
-        self.total=None
+        self.meter=Meter(model)
+        self.by_model={}
         self.limits=[]
         self.limits_at=0
         self.history=deque(maxlen=60)
@@ -79,15 +76,19 @@ class _State:
         typ=event["type"]
         op=p.get("type") if typ=="event_msg" else typ
         stamp=datetime.fromisoformat(event["timestamp"]).timestamp()
+        delta=self.meter.consume(op,p)
+        self.model=self.meter.model or self.model
         if op=="task_started":
             self.status="active"
             self.turn=[0]*4
+            self.by_model={}
             self.ttft=self.duration=None
             self.started=self.tick=stamp
             self.window=p.get("model_context_window") or self.window
         elif op=="turn_context":
-            self.model=p.get("model") or self.model
             self.effort=p.get("effort")
+        elif op in ROUTES:
+            pass
         elif op in ("task_complete","turn_aborted"):
             self.status="completed" if op=="task_complete" else "aborted"
             self.duration=_seconds(p.get("duration_ms"))
@@ -95,9 +96,9 @@ class _State:
                 self.duration=round(max(0,stamp-self.started),3)
             self.ttft=_seconds(p.get("time_to_first_token_ms"))
             if self.status=="completed" and (self.turn[0] or self.turn[2]):
-                self.turns.append([int(stamp),_rate(self.turn[2],self.duration),self.ttft,*self.turn,self.duration])
+                self.turns.append([int(stamp),_rate(self.turn[2],self.duration),self.ttft,*self.turn,self.duration,self.by_model.copy()])
             self.started=0
-        elif op=="token_count":
+        elif op in ("token_count","token_usage_record"):
             limits=p.get("rate_limits")
             if limits:
                 fresh=_limits(limits)
@@ -106,28 +107,15 @@ class _State:
                     self.limits=fresh
                     self.limits_at=stamp
             info=p.get("info") or {}
-            if not info.get("total_token_usage"):
-                return
             self.window=info.get("model_context_window") or self.window
-            current=_counts(info["total_token_usage"])
-            if current==self.total:
+            if not delta:
                 return
             last=info.get("last_token_usage")
-            if self.total and all(current[i]>=self.total[i] for i in (0,2)):
-                delta=[max(0,a-b) for a,b in zip(current,self.total)]
-            elif last:
-                delta=_counts(last)
-            else:
-                delta=current
-            self.total=current
-            if not delta[0] and not delta[2]:
-                return
-            delta[1]=min(delta[0],delta[1])
-            delta[3]=min(delta[2],delta[3])
-            self.last=_counts(last) if last else delta
+            self.last=counts(last) if last else delta
             self.context=(last.get("total_tokens") or self.last[0]+self.last[2]) if last else None
             self.lastAt=stamp
             self.turn=[a+b for a,b in zip(self.turn,delta)]
+            self.by_model[self.model]=[a+b for a,b in zip(self.by_model.get(self.model,[0]*4),delta)]
             self.history.append([int(stamp),delta[2],_rate(delta[2],stamp-self.tick) if self.tick else None])
             self.tick=stamp
         else:
@@ -147,7 +135,8 @@ class _State:
             window=self.window,speed=_rate(self.turn[2],duration),
             ttft=self.ttft,duration=duration,active=status=="active",status=status,
             updated=int(self.updated),lastAt=int(self.lastAt),history=list(self.history),
-            last=self.last,turn=self.turn,turns=list(self.turns),note=note)
+            last=self.last,turn=self.turn,turns=list(self.turns),turnModels=self.by_model.copy(),
+            configuredModel=self.meter.configured,modelSource=self.meter.source,note=note)
 
 def _read(path,tid,model):
     st=path.stat()
@@ -173,7 +162,7 @@ def _read(path,tid,model):
                     break
                 state.offset+=len(line)
             head=line[:200]
-            if not any(k in head for k in _wanted):
+            if not any(k in head for k in WANTED):
                 continue
             try:
                 state.apply(json.loads(line))

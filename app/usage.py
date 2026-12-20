@@ -4,13 +4,12 @@ from datetime import datetime
 from contextlib import closing
 from functools import lru_cache
 from compression import zstd
+from dataclasses import asdict
+from model_usage import Meter, WANTED, ROUTES
 import io, os, sqlite3, time, json
 root=Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex').resolve()
 dirs=[root/'sessions',root/'archived_sessions']
 cache={}
-def values(d):
-    return tuple(max(0,int(d.get(k) or 0)) for k in ('input_tokens','cached_input_tokens','output_tokens','reasoning_output_tokens'))
-
 def start_offset(f,size,cutoff):
     if not size or not cutoff:return 0
     def stamp():
@@ -39,8 +38,8 @@ def scan(path,tid,model,cutoff=0):
     old=cache.get(tid)
     if old and old[:2]==(path,key):return old[2]
     if old and old[0]==path and not packed and old[1][0]==key[0] and old[1][1]<key[1]:
-        rows,offset,prev,model,start,active,last=old[2:]
-    else:rows,offset,prev,start,active,last=[],0,None,0,False,0
+        rows,offset,meter,model,start,active,last=old[2:]
+    else:rows,offset,meter,start,active,last=[],0,Meter(model),0,False,0
     with (io.BufferedReader(zstd.open(path,'rb'),1048576) if packed else path.open('rb',buffering=1048576)) as f:
         if not packed:
             if not old or rows is not old[2]:
@@ -50,7 +49,7 @@ def scan(path,tid,model,cutoff=0):
             line=f.readline(256)
             if not line:break
             if not line.endswith(b'\n'):
-                if any(k in line for k in (b'"token_count"',b'"turn_context"',b'"task_started"',b'"task_complete"',b'"turn_aborted"')):
+                if any(k in line for k in WANTED):
                     line+=f.readline()
                 else:
                     while line and not line.endswith(b'\n'):line=f.readline(65536)
@@ -61,15 +60,16 @@ def scan(path,tid,model,cutoff=0):
                 if not line.endswith(b'\n'):break
                 offset=f.tell()
             h=line[:240]
-            if not (b'"token_count"' in h or b'"turn_context"' in h or b'"task_started"' in h or b'"task_complete"' in h or b'"turn_aborted"' in h):continue
+            if not any(k in h for k in WANTED):continue
             try:
                 e=json.loads(line)
                 d=e['payload']
-                if e['type']=='turn_context':
-                    model=d.get('model') or model
+                kind=d.get('type') if e['type']=='event_msg' else e['type']
+                if kind=='turn_context' or kind in ROUTES:
+                    meter.consume(kind,d)
+                    model=meter.model or model
                     continue
-                if e['type']!='event_msg':continue
-                kind=d.get('type')
+                if kind not in ('task_started','task_complete','turn_aborted','token_count','token_usage_record'):continue
                 ts=int(datetime.fromisoformat(e['timestamp']).timestamp())
                 last=ts
                 if kind=='task_started':
@@ -79,20 +79,15 @@ def scan(path,tid,model,cutoff=0):
                     if active and kind=='task_complete' and elapsed>=0.5 and len(rows)>start:
                         output=sum(x[5] for x in rows[start:])
                         if output>=50 and all(x[2]==model for x in rows[start:]):
-                            rows[-1][7:]=[elapsed,output]
+                            rows[-1][7:9]=[elapsed,output]
                     active=False
-                if kind!='token_count':continue
-                info=d.get('info') or {}
-                if not info.get('total_token_usage'):continue
-                curr=values(info['total_token_usage'])
-                if curr==prev:continue
-                if prev and curr[0]>=prev[0] and curr[2]>=prev[2]:
-                    v=[max(0,a-b) for a,b in zip(curr,prev)]
-                else:v=values(info.get('last_token_usage') or info['total_token_usage'])
-                prev=curr
-                if v[0]+v[2]:rows.append([ts,tid,model,v[0],min(v[0],v[1]),v[2],min(v[2],v[3])])
+                v=meter.consume(kind,d)
+                model=meter.model or model
+                if v:
+                    origin=meter.configured if meter.configured!=model else None
+                    rows.append([ts,tid,model,*v,0,0,meter.source,origin])
             except (ValueError,TypeError,KeyError,AttributeError,OverflowError):continue
-    cache[tid]=(path,key,rows,offset,prev,model,start,active,last)
+    cache[tid]=(path,key,rows,offset,meter,model,start,active,last)
     return rows
 
 import hashlib
@@ -104,24 +99,25 @@ def cached_rows(path,tid,model,cutoff,week):
     fn=directory/(hashlib.sha256(str(path).encode()).hexdigest()+'.json')
     if tid not in cache or coverage.get(tid,0)>cutoff:
         try:
-            k,lower,items,off,prev,m,start,active,last=json.loads(fn.read_bytes())
-            if lower<=cutoff and (tuple(k)==key or (path.suffix=='.jsonl' and k[0]==key[0] and k[1]<key[1])):
+            version,k,lower,items,off,state,m,start,active,last=json.loads(fn.read_bytes())
+            if version==2 and lower<=cutoff and (tuple(k)==key or (path.suffix=='.jsonl' and k[0]==key[0] and k[1]<key[1])):
+                meter=Meter(**state)
                 coverage[tid]=lower
-                cache[tid]=(path,tuple(k),items,off,tuple(prev) if prev else None,m,start,active,last)
+                cache[tid]=(path,tuple(k),items,off,meter,m,start,active,last)
         except (OSError,ValueError,TypeError,IndexError,KeyError):pass
     if cutoff<coverage.get(tid,0):cache.pop(tid,None)
     before=cache.get(tid)
     r=scan(path,tid,model,cutoff)
     if not before or before[2] is not cache[tid][2]:coverage[tid]=cutoff
     if before is not cache[tid]:
-        _,k,items,off,prev,m,start,active,last=cache[tid]
+        _,k,items,off,meter,m,start,active,last=cache[tid]
         lower=cutoff if week else coverage[tid]
         i=next((j for j,row in enumerate(items) if row[0]>=lower),len(items))
         if active:i=min(i,start)
         try:
             directory.mkdir(parents=True,exist_ok=True)
             tmp=fn.with_suffix('.'+str(os.getpid())+'.tmp')
-            tmp.write_text(json.dumps([k,lower,items[i:],off,prev,m,max(0,start-i),active,last],separators=(',',':')),'utf8')
+            tmp.write_text(json.dumps([2,k,lower,items[i:],off,asdict(meter),m,max(0,start-i),active,last],separators=(',',':')),'utf8')
             tmp.replace(fn)
         except OSError:pass
     return r
@@ -256,5 +252,5 @@ def snapshot(all_time=False,days=7):
         owner: info[owner][0] if owner in info else '未收录的主对话（' + owner[-6:] + '）'
         for owner in set(conversation_ids.values()) - threads.keys()
     }
-    return dict(rows=sorted(rows),threads=threads,note=note,all=all_time,days=days,
+    return dict(rows=sorted(rows,key=lambda row:row[0]),threads=threads,note=note,all=all_time,days=days,
                 projects=projects,singles=singles,conversationIds=conversation_ids,otherTitles=other_titles)

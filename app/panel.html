@@ -206,6 +206,11 @@ footer{padding:12px var(--inset) 16px;line-height:1.7}
 .rankrow .track{height:5px;background:var(--canvas)}
 .legend{flex-wrap:wrap;margin-top:6px}
 .legend span:last-child{margin-left:auto}
+.model-info{padding:7px var(--inset);border-bottom:1px solid var(--line);background:var(--canvas)}
+.voice-info{margin-top:10px;padding:10px 12px;background:var(--canvas);border-radius:8px}
+.voice-info .sub{margin-top:3px}
+.voice-info summary{cursor:pointer;font-weight:600}
+.voice-info summary b{float:right}
 .rankrow .dot{height:6px;width:6px;border-radius:50%}
 [data-k=more]{margin-top:12px;background:var(--tint)}
 .tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding-block:17px 12px}
@@ -646,10 +651,19 @@ function spark(a,c){
  return '<svg viewBox="0 0 100 25" preserveAspectRatio="none">'+(a.length>1?'<polyline fill="none" stroke="'+c+'" stroke-width="1.5" points="'+a.map((v,i)=>i*99/(a.length-1)+','+(23-v/max*21)).join(' ')+'"/>':'<path d="M0 22H100" stroke="var(--tp-border,#363843)"/>')+'</svg>'
 }
 function remaining(n){return n<=0?'等待新记录':(n>=86400?Math.floor(n/86400)+'天 ':'')+pad(Math.floor(n/3600)%24)+':'+pad(Math.floor(n/60)%60)+':'+pad(n%60)}
+function turnCost(model,counts,parts){
+ const entries=parts&&Object.keys(parts).length?Object.entries(parts):[[model,counts]];
+ return entries.every(([name])=>Object.hasOwn(rates,name))
+   ?sum(entries,([name,v])=>cost([0,0,name,...v])):null
+}
+function modelOrigin(source,origin,model){
+ if(origin&&origin!==model)return origin+' → '+model;
+ return source==='route'?'路由记录':source==='record'?'请求记录':'按设定归类'
+}
 function renderLive(partial){
- let x=live,tid=x.id||scope,rs=data.rows.filter(r=>r[1]===tid),turn=x.turn||[0,0,0,0],turns=x.turns||[],good=turns.filter(t=>t[5]>=50&&t[7]>=.5),avg=sum(good,t=>t[5])/sum(good,t=>t[7]),tps=v=>Number.isFinite(v)?v.toFixed(1):'—',lat=x.ttft??turns.filter(t=>t[2]!=null).at(-1)?.[2],ratio=x.window&&x.context!=null?x.context/x.window:null,cc=v=>rates[x.model]?money(cost([0,0,x.model,...v])):'—',active=Object.entries(data.threads).filter(([id,t])=>id===tid?x.active:t[4]).sort((a,b)=>b[1][3]-a[1][3]);
+ let x=live,tid=x.id||scope,rs=data.rows.filter(r=>r[1]===tid),turn=x.turn||[0,0,0,0],turns=x.turns||[],good=turns.filter(t=>t[5]>=50&&t[7]>=.5),avg=sum(good,t=>t[5])/sum(good,t=>t[7]),tps=v=>Number.isFinite(v)?v.toFixed(1):'—',lat=x.ttft??turns.filter(t=>t[2]!=null).at(-1)?.[2],ratio=x.window&&x.context!=null?x.context/x.window:null,cc=v=>money(turnCost(x.model,v,x.turnModels)),active=Object.entries(data.threads).filter(([id,t])=>id===tid?x.active:t[4]).sort((a,b)=>b[1][3]-a[1][3]);
  let vals=[tps(x.speed),lat==null?'—':lat.toFixed(2),tps(avg),cc(turn),turn[0]?pct(turn[1]/turn[0]):'—',num(sum(rs,total)),ratio==null?'—':pct(ratio),rs.every(r=>rates[r[2]])?money(sum(rs,cost)):'—',secs(x.duration),num(turn[2])],units=['tok/s · 估算',x.ttft==null?'秒 · 上次':'秒','tok/s · 近20轮','USD · 估算','本轮输入','已载入','最近请求','已载入','含工具时间','含推理'];
- let html='<div class="tiles">'+cards.map((i,j)=>{let c=['var(--tp-accent,#67a6ff)','var(--tp-green,#41d3b0)','var(--tp-purple,#b699fe)','var(--tp-orange,#ffbe6d)'][j],v=turns.map(t=>[t[1],t[2],t[1],cost([0,0,x.model,...t.slice(3,7)]),t[4]/t[3],t[3]+t[5],t[3],cost([0,0,x.model,...t.slice(3,7)]),t[7],t[5]][i]);return '<div class="tile"><label>'+names[i]+'</label><strong>'+vals[i]+'</strong><small>'+units[i]+'</small>'+spark(v,c)+'</div>'}).join('')+'</div>';
+ let html='<div class="tiles">'+cards.map((i,j)=>{let c=['var(--tp-accent,#67a6ff)','var(--tp-green,#41d3b0)','var(--tp-purple,#b699fe)','var(--tp-orange,#ffbe6d)'][j],v=turns.map(t=>[t[1],t[2],t[1],turnCost(x.model,t.slice(3,7),t[8]),t[4]/t[3],t[3]+t[5],t[3],turnCost(x.model,t.slice(3,7),t[8]),t[7],t[5]][i]);return '<div class="tile"><label>'+names[i]+'</label><strong>'+vals[i]+'</strong><small>'+units[i]+'</small>'+spark(v,c)+'</div>'}).join('')+'</div>';
  let parent=data.threads[tid]?.[2]||tid,group=Object.keys(data.threads).filter(k=>k===parent||data.threads[k][2]===parent);
  if(group.length>1||scope){
    const pick=group.length>1
@@ -658,6 +672,11 @@ function renderLive(partial){
          (id===parent?'主会话':'子代理')+' · '+esc(title(id))+'</option>').join('')+'</select>'
      : '<span class="title">'+esc(title(tid))+'</span>';
    html+='<div class="live-scope">'+pick+(scope?btn('返回全局','tab',1,'accent'):'')+'</div>'
+ }
+ if(x.model){
+   const label=modelOrigin(x.modelSource,x.configuredModel,x.model);
+   const changed=x.configuredModel&&x.configuredModel!==x.model;
+   html+='<div class="bar model-info"><span class="sub">'+(changed?'模型变化':esc(label))+'</span><b>'+esc(changed?label:x.model)+'</b></div>'
  }
  const timestamp=now();
  const limits=(x.rateLimits||[]).filter(l=>l.reset==null||l.reset>timestamp);
@@ -982,6 +1001,33 @@ function summary(rs){
   </section>`
 }
 
+function desktopSummary(){
+ const voice=data.skydive;
+ if(rank!==0||projectScope)return '';
+ const [a,b]=bounds();
+ const inRange=t=>(period===6||t>=a)&&t<b;
+ const n=voice?.created.filter(inRange).length;
+ let html='';
+ if(n){
+   const label=voice.defaultModel?'默认模型 '+esc(voice.defaultModel)+' · ':'';
+   html='<div class="voice-info"><div class="bar"><b>Skydive 语音</b><b>'+fmt(n)+' 条语音摘要</b></div>'+
+      '<div class="sub">'+label+'无 Token 记录，未计入用量和费用</div></div>'
+ }
+ const names={ambient_suggestions:'自动建议',ambient_suggestion_safety:'建议安全检查',thread_title:'会话标题',thread_description:'会话描述'};
+ const groups=new Map();
+ let tokens=0;
+ for(const [t,m,f,count] of data.background||[]){
+   if(!inRange(t))continue;
+   const key=m+' · '+(Object.hasOwn(names,f)?names[f]:f);
+   groups.set(key,(groups.get(key)||0)+count);tokens+=count
+ }
+ if(tokens){
+   html+='<details class="voice-info background-info"><summary><b title="'+fmt(tokens)+' Token">'+num(tokens)+' Token</b>本机桌面后台</summary>'+
+      '<p class="sub">来自本机桌面日志，单独统计，不计入对话用量或费用。</p>'+
+      [...groups].sort((a,b)=>b[1]-a[1]).map(([name,v])=>'<div class="bar sub"><span>'+esc(name)+'</span><b>'+fmt(v)+'</b></div>').join('')+'</details>'
+ }
+ return html
+}
 function rankList(rs){
  const maps=[new Map(),new Map(),new Map()];
  for(const r of rs){
@@ -1013,7 +1059,17 @@ function rankList(rs){
  return '<section class="ranking">'+head+(sort===2?'<p class="sub">按已完成轮次的加权均速排序，含工具耗时。条形显示 Token 占比。</p>':'')+arr.slice(0,limit).map(g=>{
  let name=rank===2?(data.otherTitles?.[g.k]||title(g.k)):g.k,v=unit?g.amount:g.tokens,parts=[...g.parts].sort((a,b)=>b[1]-a[1]),ratio=v/(all||1),speed=g.elapsed?(g.output/g.elapsed).toFixed(1)+' tok/s':'—';
  let tip=[name,'输入 '+fmt(sum(g.list,r=>r[3])),'缓存 '+fmt(sum(g.list,r=>r[4])),'输出 '+fmt(sum(g.list,r=>r[5])),'推理 '+fmt(sum(g.list,r=>r[6])),'均速 '+speed].join('\n');
- return '<div class="rankrow" title="'+esc(tip)+'"><div class="row"><span class="title">'+esc(name)+'</span><span class="pct">'+pct(ratio)+'</span><span class="price">'+(unit?num(g.tokens):g.list.some(r=>rates[r[2]])?money(g.amount):'—')+'</span><span class="val">'+(unit?(g.list.some(r=>rates[r[2]])?money(g.amount):'—'):num(g.tokens))+'</span></div><div class="track">'+parts.map(([m,n])=>'<i style="background:'+color(m)+';width:'+n/max*100+'%"></i>').join('')+'</div><div class="legend">'+(rank===0?'<span>均速 '+speed+' · '+g.ids.size+' 个会话</span>':parts.filter(([m,n])=>n/(v||1)>=.015).slice(0,5).map(([m,n])=>'<span>'+dot(color(m))+esc(m)+' '+Math.round(n/(v||1)*100)+'%</span>').join(''))+'<span>'+(rank===1?g.ids.size+' 会话 · ':'')+'记录 '+fmt(g.list.length)+'</span></div></div>'}).join('')+more(arr.length)+'</section>'
+ let source='';
+ if(rank===0){
+   const inferred=g.list.filter(r=>!r[9]||r[9]==='setting').length;
+   const routes=g.list.filter(r=>r[9]==='route'||r[10]);
+   source=routes.length?'路由 '+fmt(routes.length)+' 条':inferred===g.list.length?'按设定归类':inferred?'部分按设定':'请求记录';
+   tip+='\n按设定归类 '+fmt(inferred)+' 条';
+   for(const origin of new Set(routes.map(r=>r[10]).filter(Boolean))){
+     tip+='\n'+origin+' → '+name+' · '+fmt(sum(routes.filter(r=>r[10]===origin),total))+' Token'
+   }
+ }
+ return '<div class="rankrow" title="'+esc(tip)+'"><div class="row"><span class="title">'+esc(name)+'</span><span class="pct">'+pct(ratio)+'</span><span class="price">'+(unit?num(g.tokens):g.list.some(r=>rates[r[2]])?money(g.amount):'—')+'</span><span class="val">'+(unit?(g.list.some(r=>rates[r[2]])?money(g.amount):'—'):num(g.tokens))+'</span></div><div class="track">'+parts.map(([m,n])=>'<i style="background:'+color(m)+';width:'+n/max*100+'%"></i>').join('')+'</div><div class="legend">'+(rank===0?'<span>均速 '+speed+' · '+g.ids.size+' 个会话 · '+source+'</span>':parts.filter(([m,n])=>n/(v||1)>=.015).slice(0,5).map(([m,n])=>'<span>'+dot(color(m))+esc(m)+' '+Math.round(n/(v||1)*100)+'%</span>').join(''))+'<span>'+(rank===1?g.ids.size+' 会话 · ':'')+'记录 '+fmt(g.list.length)+'</span></div></div>'}).join('')+more(arr.length)+desktopSummary()+'</section>'
 }
 function more(n){return n>limit?btn('查看更多 · 剩余 '+fmt(n-limit),'more',0,'wide accent'):n?'':'<p class="empty">该时段暂无记录</p>'}
 function rowsInRange(a,b){
